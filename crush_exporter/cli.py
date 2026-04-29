@@ -5,12 +5,13 @@ Export Crush CLI conversations to Markdown, JSON, or HTML format.
 """
 
 import argparse
+import html as html_mod
 import json
 import sqlite3
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
 
 class CrushExporter:
@@ -53,73 +54,246 @@ class CrushExporter:
         cursor = self.conn.execute(query, (session_id,))
         return [dict(row) for row in cursor.fetchall()]
 
-    def export_session_to_markdown(self, session: Dict, messages: List[Dict]) -> str:
-        """Export session to Markdown format."""
-        output = []
-        created_at = datetime.fromtimestamp(session['created_at'])
-        updated_at = datetime.fromtimestamp(session['updated_at'])
+    # ── Helpers ──────────────────────────────────────────────────────────
 
-        output.append(f"# {session['title']}\n")
-        output.append(f"**Session ID:** `{session['id']}`\n")
-        output.append(f"**Created:** {created_at.strftime('%Y-%m-%d %H:%M:%S')}\n")
-        output.append(f"**Updated:** {updated_at.strftime('%Y-%m-%d %H:%M:%S')}\n")
-        output.append(f"**Messages:** {session['message_count']}\n")
+    @staticmethod
+    def _parse_tool_input(raw_input) -> dict:
+        """Parse tool input from string or dict."""
+        if raw_input is None:
+            return {}
+        if isinstance(raw_input, str):
+            try:
+                return json.loads(raw_input)
+            except json.JSONDecodeError:
+                return {}
+        if isinstance(raw_input, dict):
+            return raw_input
+        return {}
 
-        if session.get('model'):
-            output.append(f"**Model:** {session['model']}\n")
+    @staticmethod
+    def _get_text(part: dict) -> str:
+        """Extract text from a part, handling Crush's data.text nesting."""
+        pdata = part.get('data', {}) or {}
+        return pdata.get('text', '') or part.get('text', '')
 
-        if session.get('cost', 0) > 0:
-            output.append(f"**Cost:** ${session['cost']:.4f}\n")
+    def _summarize_tool_call(self, name: str, raw_input) -> str:
+        """Return a brief human-readable summary of a tool call."""
+        inp = self._parse_tool_input(raw_input)
 
-        output.append(f"**Tokens:** {session.get('prompt_tokens', 0)} prompt, {session.get('completion_tokens', 0)} completion\n")
-        output.append("\n---\n\n")
+        if name == 'edit':
+            return f"Edited `{inp.get('file_path', '?')}`"
+        if name == 'write':
+            return f"Wrote `{inp.get('path', inp.get('file_path', '?'))}`"
+        if name == 'view':
+            return f"Read `{inp.get('file_path', '?')}`"
+        if name == 'bash':
+            cmd = inp.get('command', '')
+            if len(cmd) > 80:
+                cmd = cmd[:77] + '...'
+            desc = inp.get('description', '')
+            return f"Ran `{cmd}`" + (f" — {desc}" if desc else '')
+        if name == 'ls':
+            return f"Listed `{inp.get('path', '.')}`"
+        if name == 'glob':
+            return f"Glob `{inp.get('pattern', '*')}` in `{inp.get('path', '.')}`"
+        if name in ('sourcegraph', 'search'):
+            return f"Searched Sourcegraph: `{inp.get('query', '')}`"
+        if name == 'agentic_fetch':
+            return f"Fetched `{inp.get('url', '')}`"
+        if name == 'crush_info':
+            return "Retrieved Crush config"
+        if name == 'agent':
+            prompt = inp.get('prompt', 'Agent task')
+            return prompt[:120] + ('...' if len(prompt) > 120 else '')
+        return f"Called `{name}`"
+
+    def _get_subagent_summary(self, parent_session_id: str, call_id: str) -> Optional[dict]:
+        """Look up a sub-agent session and return {actions: [...], result: str}."""
+        # Sub-agent session IDs are: <some-uuid>$${call_id}
+        # The prefix is NOT always the parent session ID, so search by suffix.
+        cursor = self.conn.execute(
+            "SELECT id FROM sessions WHERE id LIKE ?",
+            (f'%$${call_id}',)
+        )
+        row = cursor.fetchone()
+        if not row:
+            return None
+        subagent_id = dict(row)['id']
+        messages = self.get_messages(subagent_id)
+        if not messages:
+            return None
+
+        actions = []
+        final_text = ''
 
         for msg in messages:
-            role_emoji = {"user": "👤", "assistant": "🤖", "tool": "🔧", "system": "⚙️"}
-            emoji = role_emoji.get(msg['role'], "❓")
-
-            if msg['role'] == 'tool':
-                output.append(f"#### {emoji} Tool Use\n")
-                output.append(f"**Model:** {msg.get('model', 'N/A')}\n")
-            elif msg['role'] == 'system':
-                output.append(f"#### {emoji} System Message\n")
-            elif msg['role'] == 'assistant':
-                output.append(f"#### {emoji} Assistant\n")
-                if msg.get('model'):
-                    output.append(f"**Model:** {msg['model']}\n")
-            else:
-                output.append(f"#### {emoji} User\n")
-
             try:
                 parts = json.loads(msg['parts'])
-                for part in parts:
-                    if part.get('type') == 'text':
-                        text = part.get('text', '')
-                        output.append(f"\n{text}\n")
-                    elif part.get('type') == 'tool_use':
-                        output.append(f"\n**Tool:** `{part.get('name', 'unknown')}`\n")
-                        if part.get('input'):
-                            output.append(f"**Parameters:**\n```json\n{json.dumps(part['input'], indent=2)}\n```\n")
-                    elif part.get('type') == 'tool_result':
-                        output.append(f"\n**Tool Result:**\n")
-                        data = part.get('data', {})
-                        if data.get('content'):
-                            output.append(f"```\n{data['content']}\n```\n")
-                        elif data.get('output'):
-                            output.append(f"```\n{data['output']}\n```\n")
-                        elif part.get('content'):
-                            output.append(f"```\n{part['content']}\n```\n")
-                    elif part.get('type') == 'image':
-                        output.append(f"\n*[Image: {part.get('source', {}).get('type', 'unknown')}]*\n")
             except json.JSONDecodeError:
-                output.append(f"\n{msg['parts']}\n")
+                continue
 
-            output.append("\n")
+            for part in parts:
+                ptype = part.get('type', '')
+                pdata = part.get('data', {}) or {}
 
-        return "".join(output)
+                if ptype == 'tool_call':
+                    name = pdata.get('name', 'unknown')
+                    raw_input = pdata.get('input')
+                    actions.append(self._summarize_tool_call(name, raw_input))
+                elif ptype == 'text' and msg['role'] == 'assistant':
+                    text = self._get_text(part)
+                    if text:
+                        final_text = text
+
+        return {'actions': actions, 'result': final_text}
+
+    def _build_turns(self, messages: List[Dict]) -> List[Dict]:
+        """
+        Group messages into conversation turns.
+
+        Consecutive assistant + tool messages are merged into a single
+        assistant turn so the output reads naturally.
+        """
+        turns = []
+        current = None
+
+        for msg in messages:
+            role = msg['role']
+
+            # Tool messages are absorbed — never start a new turn.
+            if role == 'tool':
+                continue
+
+            if role in ('user', 'system'):
+                if current:
+                    turns.append(current)
+                current = {
+                    'role': role,
+                    'model': msg.get('model'),
+                    'texts': [],
+                    'tool_calls': [],
+                }
+                try:
+                    for p in json.loads(msg['parts']):
+                        if p.get('type') == 'text':
+                            t = self._get_text(p)
+                            if t:
+                                current['texts'].append(t)
+                except json.JSONDecodeError:
+                    current['texts'].append(msg['parts'])
+
+            elif role == 'assistant':
+                # Merge consecutive assistant messages into one turn.
+                if not (current and current['role'] == 'assistant'):
+                    if current:
+                        turns.append(current)
+                    current = {
+                        'role': 'assistant',
+                        'model': msg.get('model'),
+                        'texts': [],
+                        'tool_calls': [],
+                    }
+
+                if msg.get('model'):
+                    current['model'] = msg['model']
+
+                try:
+                    for p in json.loads(msg['parts']):
+                        ptype = p.get('type', '')
+                        if ptype == 'text':
+                            t = self._get_text(p)
+                            if t:
+                                current['texts'].append(t)
+                        elif ptype in ('tool_call', 'tool_use'):
+                            current['tool_calls'].append(p)
+                except json.JSONDecodeError:
+                    current['texts'].append(msg['parts'])
+
+        if current:
+            turns.append(current)
+
+        return turns
+
+    # ── Markdown ─────────────────────────────────────────────────────────
+
+    def export_session_to_markdown(self, session: Dict, messages: List[Dict]) -> str:
+        """Export session to Markdown format with summarized tool calls."""
+        out: list = []
+        created = datetime.fromtimestamp(session['created_at'])
+        updated = datetime.fromtimestamp(session['updated_at'])
+
+        out.append(f"# {session['title']}\n")
+        out.append(f"**Session ID:** `{session['id']}`\n")
+        out.append(f"**Created:** {created.strftime('%Y-%m-%d %H:%M:%S')}\n")
+        out.append(f"**Updated:** {updated.strftime('%Y-%m-%d %H:%M:%S')}\n")
+        out.append(f"**Messages:** {session['message_count']}\n")
+        if session.get('model'):
+            out.append(f"**Model:** {session['model']}\n")
+        if session.get('cost', 0) > 0:
+            out.append(f"**Cost:** ${session['cost']:.4f}\n")
+        out.append(
+            f"**Tokens:** {session.get('prompt_tokens', 0)} prompt, "
+            f"{session.get('completion_tokens', 0)} completion\n"
+        )
+        out.append("\n---\n\n")
+
+        session_id = session['id']
+        turns = self._build_turns(messages)
+
+        for turn in turns:
+            role = turn['role']
+            emoji = {'user': '👤', 'assistant': '🤖', 'system': '⚙️'}.get(role, '❓')
+
+            if role == 'assistant':
+                out.append(f"#### {emoji} Assistant\n")
+                if turn.get('model'):
+                    out.append(f"**Model:** {turn['model']}\n")
+            elif role == 'system':
+                out.append(f"#### {emoji} System\n")
+            else:
+                out.append(f"#### {emoji} User\n")
+
+            for text in turn['texts']:
+                out.append(f"\n{text}\n")
+
+            for part in turn['tool_calls']:
+                pdata = part.get('data', {}) or {}
+                name = pdata.get('name', part.get('name', 'unknown'))
+                raw_input = pdata.get('input', part.get('input'))
+
+                if name == 'agent':
+                    call_id = pdata.get('id', '')
+                    prompt = self._parse_tool_input(raw_input).get('prompt', 'Agent task')
+                    summary = self._get_subagent_summary(session_id, call_id)
+
+                    out.append(
+                        f"\n<details>\n"
+                        f"<summary>🤖 <strong>Sub-agent:</strong> "
+                        f"{html_mod.escape(prompt[:120])}</summary>\n\n"
+                    )
+                    if summary and summary.get('actions'):
+                        out.append("**Actions:**\n")
+                        for a in summary['actions']:
+                            out.append(f"- {a}\n")
+                        out.append("\n")
+                    if summary and summary.get('result'):
+                        result = summary['result']
+                        if len(result) > 600:
+                            result = result[:597] + '...'
+                        out.append(f"**Result:** {result}\n\n")
+                    out.append("</details>\n")
+                else:
+                    label = self._summarize_tool_call(name, raw_input)
+                    out.append(f"\n> 📎 {label}\n")
+
+            out.append("\n---\n\n")
+
+        return "".join(out)
+
+    # ── JSON ─────────────────────────────────────────────────────────────
 
     def export_session_to_json(self, session: Dict, messages: List[Dict]) -> str:
-        """Export session to JSON format."""
+        """Export session to JSON format (full fidelity)."""
         export_data = {
             "session": {
                 "id": session['id'],
@@ -148,17 +322,78 @@ class CrushExporter:
 
         return json.dumps(export_data, indent=2)
 
-    def export_session_to_html(self, session: Dict, messages: List[Dict]) -> str:
-        """Export session to HTML format."""
-        created_at = datetime.fromtimestamp(session['created_at'])
-        updated_at = datetime.fromtimestamp(session['updated_at'])
+    # ── HTML ─────────────────────────────────────────────────────────────
 
-        html = f"""<!DOCTYPE html>
+    def export_session_to_html(self, session: Dict, messages: List[Dict]) -> str:
+        """Export session to HTML format with summarized tool calls."""
+        created = datetime.fromtimestamp(session['created_at'])
+        updated = datetime.fromtimestamp(session['updated_at'])
+
+        parts_html = []
+
+        session_id = session['id']
+        turns = self._build_turns(messages)
+
+        for turn in turns:
+            role = turn['role']
+            content_parts = []
+
+            for text in turn['texts']:
+                content_parts.append(f"<p>{html_mod.escape(text)}</p>")
+
+            for part in turn['tool_calls']:
+                pdata = part.get('data', {}) or {}
+                name = pdata.get('name', part.get('name', 'unknown'))
+                raw_input = pdata.get('input', part.get('input'))
+
+                if name == 'agent':
+                    call_id = pdata.get('id', '')
+                    prompt = self._parse_tool_input(raw_input).get('prompt', 'Agent task')
+                    summary = self._get_subagent_summary(session_id, call_id)
+
+                    detail = '<details><summary>🤖 <strong>Sub-agent:</strong> '
+                    detail += html_mod.escape(prompt[:120])
+                    detail += '</summary>'
+                    if summary and summary.get('actions'):
+                        detail += '<p><strong>Actions:</strong></p><ul>'
+                        for a in summary['actions']:
+                            detail += f'<li>{html_mod.escape(a)}</li>'
+                        detail += '</ul>'
+                    if summary and summary.get('result'):
+                        result = summary['result']
+                        if len(result) > 600:
+                            result = result[:597] + '...'
+                        detail += f'<p><strong>Result:</strong> {html_mod.escape(result)}</p>'
+                    detail += '</details>'
+                    content_parts.append(detail)
+                else:
+                    label = html_mod.escape(self._summarize_tool_call(name, raw_input))
+                    content_parts.append(
+                        f'<div class="tool-action">📎 {label}</div>'
+                    )
+
+            inner = "\n".join(content_parts) if content_parts else ""
+            css_class = role
+            header = {'user': '👤 User', 'assistant': '🤖 Assistant', 'system': '⚙️ System'}.get(role, role.title())
+            model_line = ""
+            if role == 'assistant' and turn.get('model'):
+                model_line = f'<span class="model-tag">{html_mod.escape(turn["model"])}</span>'
+
+            parts_html.append(
+                f'<div class="message {css_class}">\n'
+                f'  <div class="message-header">{header} {model_line}</div>\n'
+                f'  {inner}\n'
+                f'</div>'
+            )
+
+        messages_html = "\n".join(parts_html)
+
+        return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{session['title']} - Crush Conversation</title>
+    <title>{html_mod.escape(session['title'])} - Crush Conversation</title>
     <style>
         body {{
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, sans-serif;
@@ -186,9 +421,7 @@ class CrushExporter:
             border-radius: 6px;
             margin: 20px 0;
         }}
-        .metadata p {{
-            margin: 5px 0;
-        }}
+        .metadata p {{ margin: 5px 0; }}
         .message {{
             margin: 20px 0;
             padding: 15px;
@@ -203,10 +436,6 @@ class CrushExporter:
             background: #fef9e7;
             border-left-color: #f1c40f;
         }}
-        .message.tool {{
-            background: #e8f8f5;
-            border-left-color: #2ecc71;
-        }}
         .message.system {{
             background: #f4e8f8;
             border-left-color: #9b59b6;
@@ -216,12 +445,38 @@ class CrushExporter:
             margin-bottom: 10px;
             color: #2c3e50;
         }}
-        pre {{
-            background: #2c3e50;
-            color: #ecf0f1;
-            padding: 15px;
+        .model-tag {{
+            font-weight: normal;
+            font-size: 0.85em;
+            color: #7f8c8d;
+            margin-left: 8px;
+        }}
+        .tool-action {{
+            background: #ecf0f1;
+            padding: 4px 10px;
             border-radius: 4px;
-            overflow-x: auto;
+            font-size: 0.9em;
+            color: #555;
+            margin: 4px 0;
+        }}
+        details {{
+            background: #f0f7ff;
+            border: 1px solid #d0e3f7;
+            border-radius: 6px;
+            padding: 10px;
+            margin: 8px 0;
+        }}
+        details summary {{
+            cursor: pointer;
+            font-weight: 500;
+        }}
+        details ul {{
+            margin: 8px 0;
+            padding-left: 20px;
+        }}
+        details li {{
+            margin: 2px 0;
+            font-size: 0.9em;
         }}
         code {{
             background: #ecf0f1;
@@ -232,60 +487,21 @@ class CrushExporter:
 </head>
 <body>
     <div class="container">
-        <h1>{session['title']}</h1>
+        <h1>{html_mod.escape(session['title'])}</h1>
         <div class="metadata">
             <p><strong>Session ID:</strong> <code>{session['id']}</code></p>
-            <p><strong>Created:</strong> {created_at.strftime('%Y-%m-%d %H:%M:%S')}</p>
-            <p><strong>Updated:</strong> {updated_at.strftime('%Y-%m-%d %H:%M:%S')}</p>
+            <p><strong>Created:</strong> {created.strftime('%Y-%m-%d %H:%M:%S')}</p>
+            <p><strong>Updated:</strong> {updated.strftime('%Y-%m-%d %H:%M:%S')}</p>
             <p><strong>Messages:</strong> {session['message_count']}</p>
             <p><strong>Tokens:</strong> {session.get('prompt_tokens', 0)} prompt, {session.get('completion_tokens', 0)} completion</p>
         </div>
-"""
-
-        for msg in messages:
-            try:
-                parts = json.loads(msg['parts'])
-                message_content = ""
-
-                for part in parts:
-                    if part.get('type') == 'text':
-                        message_content += f"<p>{part.get('text', '')}</p>"
-                    elif part.get('type') == 'tool_use':
-                        message_content += f"<p><strong>Tool:</strong> <code>{part.get('name', 'unknown')}</code></p>"
-                        if part.get('input'):
-                            message_content += f"<pre>{json.dumps(part['input'], indent=2)}</pre>"
-                    elif part.get('type') == 'tool_result':
-                        message_content += f"<p><strong>Tool Result:</strong></p>"
-                        data = part.get('data', {})
-                        if data.get('content'):
-                            message_content += f"<pre>{data['content']}</pre>"
-                        elif data.get('output'):
-                            message_content += f"<pre>{data['output']}</pre>"
-                        elif part.get('content'):
-                            message_content += f"<pre>{part['content']}</pre>"
-                    elif part.get('type') == 'image':
-                        message_content += "<p><em>[Image]</em></p>"
-
-                html += f"""
-        <div class="message {msg['role']}">
-            <div class="message-header">{msg['role'].title()}</div>
-            {message_content}
-        </div>
-"""
-            except json.JSONDecodeError:
-                html += f"""
-        <div class="message {msg['role']}">
-            <div class="message-header">{msg['role'].title()}</div>
-            <p>{msg['parts']}</p>
-        </div>
-"""
-
-        html += """
+        {messages_html}
     </div>
 </body>
 </html>
 """
-        return html
+
+    # ── Orchestration ────────────────────────────────────────────────────
 
     def export_session(self, session_id: str, output_dir: Path, format: str = "markdown"):
         """Export a single session to file."""
@@ -298,7 +514,9 @@ class CrushExporter:
         messages = self.get_messages(session_id)
 
         timestamp = datetime.fromtimestamp(session['created_at']).strftime('%Y%m%d')
-        safe_title = "".join(c for c in session['title'] if c.isalnum() or c in (' ', '-', '_')).strip()
+        safe_title = "".join(
+            c for c in session['title'] if c.isalnum() or c in (' ', '-', '_')
+        ).strip()
 
         if format == "markdown":
             content = self.export_session_to_markdown(session, messages)
