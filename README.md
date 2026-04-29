@@ -13,51 +13,49 @@ Export Crush CLI conversations to Markdown, JSON, or HTML format.
 
 ## Installation
 
-```bash
-pip install -e .
-```
-
-**Note:** If you're experiencing pip issues (e.g., Python 3.14 compatibility), you can run the tool directly without installation:
+Requires [uv](https://docs.astral.sh/uv/).
 
 ```bash
-PYTHONPATH=. python3 -m crush_exporter.cli [options]
+git clone https://github.com/collinpfeifer/crush-exporter.git
+cd crush-exporter
+uv sync
 ```
 
 ## Usage
 
-### Quick Start
+All commands are run via `uv run`:
 
 ```bash
 # List all sessions
-PYTHONPATH=. python3 -m crush_exporter.cli --list
+uv run crush-export --list
 
 # Export a specific session
-PYTHONPATH=. python3 -m crush_exporter.cli --extract <session-id>
+uv run crush-export --extract <session-id>
 
 # Export recent 5 sessions
-PYTHONPATH=. python3 -m crush_exporter.cli --recent 5
+uv run crush-export --recent 5
 
 # Export all sessions
-PYTHONPATH=. python3 -m crush_exporter.cli --all
+uv run crush-export --all
 ```
 
 ### Advanced Usage
 
 ```bash
 # Specify custom output directory
-PYTHONPATH=. python3 -m crush_exporter.cli --recent 3 --output ~/crush-backups
+uv run crush-export --recent 3 --output ~/crush-backups
 
 # Export as JSON
-PYTHONPATH=. python3 -m crush_exporter.cli --format json --all
+uv run crush-export --format json --all
 
 # Export as HTML
-PYTHONPATH=. python3 -m crush_exporter.cli --format html --recent 5
+uv run crush-export --format html --recent 5
 
 # Use custom database path
-PYTHONPATH=. python3 -m crush_exporter.cli --db /path/to/crush.db --list
+uv run crush-export --db /path/to/crush.db --list
 
 # Export specific session from custom database
-PYTHONPATH=. python3 -m crush_exporter.cli --db /tmp/crush-backup.db --extract <session-id>
+uv run crush-export --db /tmp/crush-backup.db --extract <session-id>
 ```
 
 ## Database Structure
