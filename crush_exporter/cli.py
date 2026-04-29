@@ -367,7 +367,8 @@ Examples:
 
             for i, session in enumerate(sessions, 1):
                 created_at = datetime.fromtimestamp(session['created_at']).strftime('%Y-%m-%d %H:%M')
-                print(f"{i:3d}. {session['title'][:50]:50s} [{session['id'][:8]}]")
+                print(f"{i:3d}. {session['title'][:50]}")
+                print(f"     ID: {session['id']}")
                 print(f"     {created_at} | {session['message_count']} msgs | ${session.get('cost', 0):.4f}")
                 print()
 
